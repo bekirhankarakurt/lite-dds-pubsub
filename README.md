@@ -196,13 +196,24 @@ Design trade-offs:
 
 | Decision | Why | Cost |
 |---|---|---|
-| Multicast for everything (data, NACKs, repairs) | One socket, no per-peer state, trivial discovery | Repairs reach every subscriber; no encryption or auth |
+| Multicast for discovery, data and NACKs | Little per-peer state, trivial discovery | No encryption or auth |
+| Repairs go by unicast to the participant that sent the NACK | Other subscribers do not receive samples they already have | A second socket per participant; multicast listeners such as `dds_spy` do not see unicast repairs |
 | Samples sent only while a matching remote reader is known | No traffic on idle topics, loopback shortcut is truly network-free | A reader joining mid-stream misses samples until discovered (a few ms) |
 | Volatile durability: late joiners start at the first sample they see | Simple and predictable | No history replay for new subscribers |
 | Retransmit window = writer `history_depth` | Bounded memory | Older gaps are skipped and reported as `SamplesLost` |
 | Topic and type name carried in every DATA packet | Stateless receivers, safe type matching | About 60 bytes of overhead per sample |
 | Injectable `Clock` and `Transport` | Deterministic tests of leases, deadlines, retransmit | One extra virtual call per packet |
 | No fragmentation layer (max 64 KB datagram) | Keeps the wire format small | Keep samples under the path MTU (~1400 B) to avoid IP fragmentation on a LAN |
+
+### Repairs
+
+A UDP participant sends from a socket with its own port, so the source address of its packets identifies it even when several participants share a host. A writer answers a NACK by unicast when that source address is the one that announced a matching reader. It multicasts the repair instead when:
+
+- the requester is unknown, has no matching reader, or the NACK came from a different address than its ANNOUNCE;
+- the peer has no unicast address (it runs a version that sends from the group port, or a custom `Transport` without `send_to()`/`last_source()`);
+- the same participant asks for the same sample again, because the unicast repair was lost or blocked by a firewall.
+
+`WriterStats::unicast_repairs` counts the repairs sent by unicast. The packet format is unchanged, so both kinds of peer interoperate.
 
 ## Wire format
 
@@ -232,11 +243,11 @@ QoS matching: topic and type name must be equal, and a reliable reader does not 
 ## Testing
 
 ```bash
-ctest --test-dir build --output-on-failure                       # 8 test programs
+ctest --test-dir build --output-on-failure                       # 9 test programs
 cmake -S . -B build-asan -DLDDS_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan -j && ctest --test-dir build-asan
 ```
 
-The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec, every truncation of a packet, discovery and lease expiry, retransmit after burst and tail loss, unrecoverable gaps, duplicates, deadlines, record/replay and real UDP multicast. Protocol timing runs on a virtual clock and the in-memory bus, so the suite is fast and deterministic. The UDP tests skip (CTest status "skipped") when multicast sockets cannot be created. CI runs GCC, Clang, an ASan/UBSan job, clang-tidy (`.clang-tidy`), cppcheck and CodeQL; line coverage is published with the [documentation](https://bekirhankarakurt.github.io/lite-dds-pubsub/coverage/).
+The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec, every truncation of a packet, discovery and lease expiry, retransmit after burst and tail loss, unicast repairs and their multicast fallback, unrecoverable gaps, duplicates, deadlines, record/replay and real UDP multicast. Protocol timing runs on a virtual clock and the in-memory bus, so the suite is fast and deterministic. The UDP tests skip (CTest status "skipped") when multicast sockets cannot be created. CI runs GCC, Clang, an ASan/UBSan job, clang-tidy (`.clang-tidy`), cppcheck and CodeQL; line coverage is published with the [documentation](https://bekirhankarakurt.github.io/lite-dds-pubsub/coverage/).
 
 ## Troubleshooting / FAQ
 
@@ -247,6 +258,8 @@ The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec,
 **The publisher prints `subscribers matched: 0`.** No subscriber with the same topic *and* type name was discovered within `--wait` seconds. Reliable readers also never match best-effort writers; start the publisher without `--best-effort`.
 
 **Why did `dds_spy` show only ANNOUNCE packets?** Data is only sent while a matching subscriber exists. Start a subscriber first.
+
+**Why are some repairs missing in `dds_spy`?** A repair normally goes by unicast to the subscriber that asked for it. Only repairs that fall back to multicast are visible on the group.
 
 **Reliable samples arrive late.** Repairs wait for the NACK interval (20 ms) and heartbeat period (100 ms); both are fields of `ldds::Config`.
 
@@ -273,7 +286,7 @@ src/                 wire, describe, participant, UDP/memory transports, capture
 apps/                hello_pubsub, sensor_publisher, logger_subscriber, dds_spy, lossy_link_demo
 apps/common/         argument parser, demo message type, helpers
 bench/               ldds_bench
-tests/               check.hpp harness + 8 test programs
+tests/               check.hpp harness + 9 test programs
 docs/                demo.tape (vhs script) and demo.gif
 Doxyfile             API documentation config (published to GitHub Pages)
 .clang-tidy          static analysis profile
@@ -294,7 +307,7 @@ CHANGELOG.md  CONTRIBUTING.md  SECURITY.md
 - [x] Sensor publisher, logger subscriber, spy tool, benchmark
 - [x] CI: sanitizers, clang-tidy, cppcheck, CodeQL, coverage, API docs, tagged releases
 - [ ] Compact numeric topic ids to shrink per-sample overhead
-- [ ] Unicast repairs to the requesting reader
+- [x] Unicast repairs to the requesting reader
 - [ ] Durable (late-joiner) history for reliable topics
 - [ ] IPv6 and Windows/macOS CI
 
