@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
         }
 
         const bool quiet = args.flag("quiet");
+        const std::int64_t limit = args.integer("count");
         std::int64_t received = 0;
         ldds::Qos qos = args.flag("best-effort") ? ldds::Qos::best_effort() : ldds::Qos::reliable();
         qos.history_depth = static_cast<std::uint16_t>(args.integer("depth"));
@@ -81,6 +82,7 @@ int main(int argc, char** argv) {
         qos.deadline = std::chrono::milliseconds{args.integer("deadline")};
         auto sub = participant.create_subscriber<app::ImuSample>(
             args.text("topic"), qos, [&](const app::ImuSample& s, const ldds::SampleInfo& info) {
+                if (limit > 0 && received >= limit) return;  // one spin can deliver many samples
                 ++received;
                 if (csv.is_open()) {
                     csv << s.counter << ',' << s.time_s << ',' << s.ax << ',' << s.ay << ',' << s.az << ',' << s.gx
@@ -97,7 +99,6 @@ int main(int argc, char** argv) {
 
         using Clock = std::chrono::steady_clock;
         const auto start = Clock::now();
-        const std::int64_t limit = args.integer("count");
         const double max_seconds = args.real("duration");
         while (!app::stop_requested()) {
             if (limit > 0 && received >= limit) break;
@@ -111,7 +112,7 @@ int main(int argc, char** argv) {
         }
 
         const ldds::ReaderStats st = sub.stats();
-        std::cout << "received=" << st.received << " lost=" << st.lost << " duplicates=" << st.duplicates
+        std::cout << "received=" << received << " lost=" << st.lost << " duplicates=" << st.duplicates
                   << " deadline_missed=" << st.deadline_missed << " nacks_sent=" << st.nacks_sent << '\n' << std::flush;
     } catch (const std::exception& e) {
         std::cerr << "logger_subscriber: " << e.what() << '\n';
