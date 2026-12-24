@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
         {"depth", app::Kind::Int, "reader history depth", "16"},
         {"deadline", app::Kind::Int, "report a miss after N ms without samples (0 = off)", "0"},
         {"best-effort", app::Kind::Flag, "use best-effort instead of reliable QoS", ""},
+        {"durable", app::Kind::Flag, "also request the samples published before this subscriber joined", ""},
         {"csv", app::Kind::Text, "append samples to this CSV file", ""},
         {"record", app::Kind::Text, "record raw network traffic to this capture file", ""},
         {"replay", app::Kind::Text, "read traffic from a capture file instead of the network", ""},
@@ -76,6 +77,7 @@ int main(int argc, char** argv) {
         std::int64_t received = 0;
         ldds::Qos qos = args.flag("best-effort") ? ldds::Qos::best_effort() : ldds::Qos::reliable();
         qos.history_depth = static_cast<std::uint16_t>(args.integer("depth"));
+        if (args.flag("durable")) qos.durability = ldds::Durability::TransientLocal;
         qos.deadline = std::chrono::milliseconds{args.integer("deadline")};
         auto sub = participant.create_subscriber<app::ImuSample>(
             args.text("topic"), qos, [&](const app::ImuSample& s, const ldds::SampleInfo& info) {
