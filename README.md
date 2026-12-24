@@ -158,10 +158,11 @@ All binaries land in `build/bin/`. Every tool accepts `--help`; the network opti
 6. **Join late without missing the start.** The publisher keeps its last `--depth` samples; a durable logger started
    later receives them first, then the live stream:
    ```bash
-   ./build/bin/sensor_publisher --depth 500 --rate 10 --wait 0 &
+   ./build/bin/sensor_publisher --depth 500 --rate 10 --wait 0 --count 200 &
    sleep 5
-   ./build/bin/logger_subscriber --durable
+   ./build/bin/logger_subscriber --durable --count 100   # about 50 from the history, the rest live
    ```
+   Start the logger before the publisher finishes: the history is gone when the publisher exits.
 7. **Benchmark.** `./build/bin/ldds_bench --path udp --size 256 --best-effort`
 
 Reference numbers (Release, GCC 13, one Linux container, 64-byte samples, reliable QoS; yours will differ):
@@ -267,11 +268,11 @@ QoS matching: topic and type name must be equal, and a reliable reader does not 
 ## Testing
 
 ```bash
-ctest --test-dir build --output-on-failure                       # 10 test programs
+ctest --test-dir build --output-on-failure                       # 10 test programs + 1 end-to-end script
 cmake -S . -B build-asan -DLDDS_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan -j && ctest --test-dir build-asan
 ```
 
-The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec, every truncation of a packet, discovery and lease expiry, retransmit after burst and tail loss, unicast repairs and their multicast fallback, unrecoverable gaps, late-joiner history, duplicates, deadlines, record/replay and real UDP multicast. Protocol timing runs on a virtual clock and the in-memory bus, so the suite is fast and deterministic. The UDP tests skip (CTest status "skipped") when multicast sockets cannot be created. CI runs GCC, Clang, an ASan/UBSan job, clang-tidy (`.clang-tidy`), cppcheck and CodeQL; line coverage is published with the [documentation](https://bekirhankarakurt.github.io/lite-dds-pubsub/coverage/).
+The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec, every truncation of a packet, discovery and lease expiry, retransmit after burst and tail loss, unicast repairs and their multicast fallback, unrecoverable gaps, late-joiner history, duplicates, deadlines, record/replay and real UDP multicast. Protocol timing runs on a virtual clock and the in-memory bus, so the suite is fast and deterministic. `tests/test_durable_udp.sh` runs `sensor_publisher` and `logger_subscriber` over loopback multicast and checks that a late `--durable` logger gets the history in order and then live samples, and that one without it gets no history; CI repeats it 10 times. The UDP tests skip (CTest status "skipped") when multicast sockets cannot be created. CI runs GCC, Clang, an ASan/UBSan job, clang-tidy (`.clang-tidy`), cppcheck and CodeQL; line coverage is published with the [documentation](https://bekirhankarakurt.github.io/lite-dds-pubsub/coverage/).
 
 ## Troubleshooting / FAQ
 
@@ -310,7 +311,7 @@ src/                 wire, describe, participant, UDP/memory transports, capture
 apps/                hello_pubsub, sensor_publisher, logger_subscriber, dds_spy, lossy_link_demo
 apps/common/         argument parser, demo message type, helpers
 bench/               ldds_bench
-tests/               check.hpp harness + 10 test programs
+tests/               check.hpp harness + 10 test programs, end-to-end UDP script
 docs/                demo.tape (vhs script) and demo.gif
 Doxyfile             API documentation config (published to GitHub Pages)
 .clang-tidy          static analysis profile

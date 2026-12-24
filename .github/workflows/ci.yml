@@ -25,6 +25,13 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Repeat the end-to-end UDP test
         run: ctest --test-dir build -R '^durable_udp$' --repeat until-fail:10 --verbose
+      - name: README late-joiner recipe
+        run: |
+          ./build/bin/sensor_publisher --depth 500 --rate 10 --wait 0 --count 200 &
+          sleep 5
+          timeout 30 ./build/bin/logger_subscriber --durable --count 100 | tee late.log
+          grep -q '^seq=   1 ' late.log
+          grep -q '^received=100 lost=0 ' late.log
       - name: Smoke test
         run: |
           ./build/bin/lossy_link_demo
