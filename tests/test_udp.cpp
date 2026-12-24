@@ -37,6 +37,35 @@ TEST(multicast_datagrams_reach_every_socket) {
     CHECK(*got == payload);
 }
 
+TEST(unicast_reply_reaches_only_the_sender) {
+    std::unique_ptr<Transport> asker;
+    std::unique_ptr<Transport> replier;
+    std::unique_ptr<Transport> bystander;
+    try {
+        asker = make_udp_transport(test_config(17453));
+        replier = make_udp_transport(test_config(17453));
+        bystander = make_udp_transport(test_config(17453));
+    } catch (const std::runtime_error& e) {
+        SKIP(e.what());
+    }
+    const Bytes request{1};
+    const Bytes reply{2};
+    REQUIRE(asker->send(request));
+    for (Transport* t : {asker.get(), replier.get(), bystander.get()}) {
+        const auto got = t->receive(milliseconds{1000});
+        REQUIRE(got.has_value());
+        CHECK(*got == request);
+    }
+    const auto source = replier->last_source();
+    REQUIRE(source.has_value());
+    REQUIRE(replier->send_to(reply, *source));
+    const auto got = asker->receive(milliseconds{1000});
+    REQUIRE(got.has_value());
+    CHECK(*got == reply);
+    CHECK(!replier->receive(milliseconds{50}).has_value());
+    CHECK(!bystander->receive(milliseconds{50}).has_value());
+}
+
 TEST(participants_exchange_samples_over_udp) {
     std::unique_ptr<Participant> a;
     std::unique_ptr<Participant> b;

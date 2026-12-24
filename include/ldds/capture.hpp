@@ -45,6 +45,10 @@ public:
     RecordingTransport(std::unique_ptr<Transport> inner, const std::string& path);
 
     [[nodiscard]] bool send(const Bytes& datagram) override { return inner_->send(datagram); }
+    [[nodiscard]] bool send_to(const Bytes& datagram, const PeerAddress& to) override {
+        return inner_->send_to(datagram, to);
+    }
+    [[nodiscard]] std::optional<PeerAddress> last_source() const override { return inner_->last_source(); }
     [[nodiscard]] std::optional<Bytes> receive(std::chrono::milliseconds timeout) override;
 
 private:
