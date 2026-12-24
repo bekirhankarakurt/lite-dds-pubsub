@@ -9,6 +9,9 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - `Transport::send_to()` and `Transport::last_source()`, with defaults that keep custom transports on multicast.
 - `WriterStats::unicast_repairs`.
+- `Durability::TransientLocal` for reliable readers: a late joiner receives the samples the writer still holds in its
+  history, in order, before live ones. The reader requests them with ordinary NACKs, so the wire format is unchanged
+  and writers need no upgrade. `logger_subscriber --durable` uses it.
 
 ### Changed
 - Repairs go by unicast to the participant that sent the NACK, and fall back to multicast when it has no
@@ -17,6 +20,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 - A reliable reader no longer discards samples it had already received when an earlier gap becomes unrecoverable.
+- Heartbeats with an empty or inverted sequence range are ignored.
 
 ## [1.0.0] - 2026-11-04
 
