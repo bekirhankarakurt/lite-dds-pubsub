@@ -23,6 +23,8 @@ jobs:
         run: cmake --build build -j
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Repeat the end-to-end UDP test
+        run: ctest --test-dir build -R '^durable_udp$' --repeat until-fail:10 --verbose
       - name: Smoke test
         run: |
           ./build/bin/lossy_link_demo

@@ -15,3 +15,10 @@ ldds_add_test(capture)
 ldds_add_test(udp)
 ldds_add_test(unicast_repair)
 ldds_add_test(durability)
+
+if(TARGET sensor_publisher AND TARGET logger_subscriber)
+  add_test(NAME durable_udp
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_durable_udp.sh
+      $<TARGET_FILE:sensor_publisher> $<TARGET_FILE:logger_subscriber>)
+  set_tests_properties(durable_udp PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
