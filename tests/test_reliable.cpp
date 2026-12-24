@@ -104,6 +104,18 @@ TEST(unrecoverable_gap_is_reported_and_skipped) {
     CHECK_EQ(rig.lost_events, 2U);
 }
 
+TEST(samples_received_after_an_unrecoverable_gap_are_delivered) {
+    Rig rig(Qos::reliable(2), Qos::reliable());
+    drop_data(rig.net, [](std::uint64_t seq) { return seq == 2 || seq == 4; });
+    for (std::int32_t i = 1; i <= 7; ++i) rig.pub.write(pose(i));
+    rig.net.run(milliseconds{500}, {rig.a.get(), rig.b.get()});
+    // Only 6 and 7 are still in the writer history, but 3 and 5 had already arrived.
+    const std::vector<std::int32_t> expected{1, 3, 5, 6, 7};
+    CHECK(rig.ids == expected);
+    CHECK_EQ(rig.sub.stats().lost, 2U);
+    CHECK_EQ(rig.lost_events, 2U);
+}
+
 TEST(duplicate_samples_are_ignored) {
     TestNet net;
     auto a = net.make("alpha", 1);

@@ -15,6 +15,9 @@ All notable changes to this project are documented here. The format follows
   verified unicast address or asks for the same sample again. The wire format is unchanged.
 - The UDP transport sends from a socket with its own port instead of the group port.
 
+### Fixed
+- A reliable reader no longer discards samples it had already received when an earlier gap becomes unrecoverable.
+
 ## [1.0.0] - 2026-11-04
 
 ### Added

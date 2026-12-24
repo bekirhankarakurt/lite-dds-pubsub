@@ -214,6 +214,18 @@ struct Participant::Impl {
         }
     }
 
+    /// Gives up on samples below `first`, which the writer no longer holds. Samples already received
+    /// are still delivered; only the gaps between them are reported as lost.
+    void skip_to(LocalReader& r, const WriterKey& key, RemoteWriterState& st, std::uint64_t first, Deferred& out) {
+        drain_pending(r, key, st, out);
+        while (st.next_seq < first) {
+            const std::uint64_t next = st.pending.empty() ? first : std::min(first, st.pending.begin()->first);
+            note_lost(r, key.first, next - st.next_seq, out);
+            st.next_seq = next;
+            drain_pending(r, key, st, out);
+        }
+    }
+
     void maybe_nack(LocalReader& r, const WriterKey& key, RemoteWriterState& st, TimePoint now) {
         if (st.known_last < st.next_seq || now < st.next_nack) return;
         Nack nack{key.first, key.second, {}};
@@ -279,12 +291,7 @@ struct Participant::Impl {
                 st.next_seq = h.last_seq + 1;
                 st.last_rx = now;
             }
-            if (h.first_seq > st.next_seq) {
-                note_lost(r, pid, h.first_seq - st.next_seq, out);
-                st.next_seq = h.first_seq;
-                st.pending.erase(st.pending.begin(), st.pending.lower_bound(h.first_seq));
-                drain_pending(r, key, st, out);
-            }
+            skip_to(r, key, st, h.first_seq, out);
             st.known_last = std::max(st.known_last, h.last_seq);
             maybe_nack(r, key, st, now);
         }
