@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <random>
@@ -20,6 +22,7 @@ using WriterKey = std::pair<std::uint64_t, std::uint32_t>;  // remote participan
 constexpr std::size_t kMaxPending = 4096;
 constexpr std::size_t kMaxNackSeqs = 64;
 constexpr std::size_t kMaxBatch = 256;
+constexpr std::size_t kMaxResume = 256;
 constexpr std::size_t kMaxNameLength = 255;
 
 struct StoredSample {
@@ -53,6 +56,7 @@ struct RemoteWriterState {
     TimePoint last_rx;
     TimePoint next_nack;
     bool deadline_flagged{false};
+    bool awaiting_range{false};  ///< durable reader that does not know yet where the writer history starts
 };
 
 struct LocalReader {
@@ -62,6 +66,10 @@ struct LocalReader {
     Qos qos;
     std::shared_ptr<const Participant::RawHandler> handler;
     std::map<WriterKey, RemoteWriterState> remotes;
+    /// Durable readers: next sequence number per writer whose lease expired, so that a peer that
+    /// comes back does not replay samples that were already delivered.
+    std::map<WriterKey, std::uint64_t> resume;
+    bool replay_local{false};  ///< history of local writers still has to be delivered
     ReaderStats stats;
 };
 
@@ -74,6 +82,8 @@ struct RemoteEntry {
 bool compatible(const Qos& writer, const Qos& reader) {
     return reader.reliability != Reliability::Reliable || writer.reliability != Reliability::BestEffort;
 }
+
+bool is_durable(const Qos& qos) { return qos.durability == Durability::TransientLocal; }
 
 std::uint64_t random_id() {
     std::random_device rd;
@@ -88,6 +98,9 @@ void validate_endpoint(const std::string& topic, const std::string& type_name, c
     }
     if (qos.history_depth == 0) throw std::invalid_argument("history depth must be at least 1");
     if (qos.deadline.count() < 0) throw std::invalid_argument("deadline must not be negative");
+    if (is_durable(qos) && qos.reliability != Reliability::Reliable) {
+        throw std::invalid_argument("transient-local durability requires reliable QoS");
+    }
 }
 
 }  // namespace
@@ -227,7 +240,7 @@ struct Participant::Impl {
     }
 
     void maybe_nack(LocalReader& r, const WriterKey& key, RemoteWriterState& st, TimePoint now) {
-        if (st.known_last < st.next_seq || now < st.next_nack) return;
+        if (st.awaiting_range || st.known_last < st.next_seq || now < st.next_nack) return;
         Nack nack{key.first, key.second, {}};
         for (std::uint64_t s = st.next_seq; s <= st.known_last && nack.seqs.size() < kMaxNackSeqs; ++s) {
             if (st.pending.find(s) == st.pending.end()) nack.seqs.push_back(s);
@@ -236,6 +249,39 @@ struct Participant::Impl {
         send_packet(Packet{id, std::move(nack)});
         st.next_nack = now + config.nack_interval;
         ++r.stats.nacks_sent;
+    }
+
+    /// First heartbeat seen by a durable reader: start at the oldest sample the writer holds, or where
+    /// the reader stopped if this writer was known before its lease expired.
+    static void begin_replay(LocalReader& r, const WriterKey& key, RemoteWriterState& st, const Heartbeat& h) {
+        st.awaiting_range = false;
+        st.next_seq = st.pending.empty() ? h.first_seq : std::min(h.first_seq, st.pending.begin()->first);
+        const auto it = r.resume.find(key);
+        if (it == r.resume.end()) return;
+        // A lower range means that the writer restarted its numbering under the same id.
+        if (it->second - 1 <= h.last_seq) {
+            st.next_seq = it->second;
+            const auto end = st.pending.lower_bound(st.next_seq);
+            r.stats.duplicates += static_cast<std::uint64_t>(std::distance(st.pending.begin(), end));
+            st.pending.erase(st.pending.begin(), end);
+        }
+        r.resume.erase(it);
+    }
+
+    /// Delivers the history of matching local writers to durable readers created after the samples.
+    void replay_local_history(Deferred& out) {
+        for (auto& reader : readers) {
+            LocalReader& r = reader.second;
+            if (!r.replay_local) continue;
+            r.replay_local = false;
+            for (const auto& writer : writers) {
+                const LocalWriter& w = writer.second;
+                if (r.topic != w.topic || r.type != w.type || !compatible(w.qos, r.qos)) continue;
+                for (const StoredSample& s : w.history) {
+                    deliver(r, SampleInfo{id, w.id, s.seq, s.timestamp_ns}, s.payload, out);
+                }
+            }
+        }
     }
 
     void handle_data(std::uint64_t pid, Data& d, TimePoint now, Deferred& out) {
@@ -248,7 +294,10 @@ struct Participant::Impl {
             const WriterKey key{pid, d.writer_id};
             auto [it, inserted] = r.remotes.try_emplace(key);
             RemoteWriterState& st = it->second;
-            if (inserted) st.next_seq = d.seq;
+            if (inserted) {
+                st.awaiting_range = is_durable(r.qos);
+                st.next_seq = d.seq;
+            }
             st.last_rx = now;
             st.deadline_flagged = false;
             const SampleInfo info{pid, d.writer_id, d.seq, d.timestamp_ns};
@@ -265,9 +314,9 @@ struct Participant::Impl {
             }
 
             st.known_last = std::max(st.known_last, d.seq);
-            if (d.seq < st.next_seq || st.pending.count(d.seq) != 0) {
+            if (st.pending.count(d.seq) != 0 || (!st.awaiting_range && d.seq < st.next_seq)) {
                 ++r.stats.duplicates;
-            } else if (d.seq == st.next_seq) {
+            } else if (!st.awaiting_range && d.seq == st.next_seq) {
                 deliver(r, info, payload, out);
                 ++st.next_seq;
                 drain_pending(r, key, st, out);
@@ -279,6 +328,7 @@ struct Participant::Impl {
     }
 
     void handle_heartbeat(std::uint64_t pid, const Heartbeat& h, TimePoint now, Deferred& out) {
+        if (h.first_seq == 0 || h.first_seq > h.last_seq) return;  // no writer sends an empty range
         for (auto& entry : readers) {
             LocalReader& r = entry.second;
             if (r.qos.reliability != Reliability::Reliable) continue;
@@ -288,9 +338,11 @@ struct Participant::Impl {
             auto [it, inserted] = r.remotes.try_emplace(key);
             RemoteWriterState& st = it->second;
             if (inserted) {
+                st.awaiting_range = is_durable(r.qos);
                 st.next_seq = h.last_seq + 1;
                 st.last_rx = now;
             }
+            if (st.awaiting_range) begin_replay(r, key, st, h);
             skip_to(r, key, st, h.first_seq, out);
             st.known_last = std::max(st.known_last, h.last_seq);
             maybe_nack(r, key, st, now);
@@ -325,10 +377,27 @@ struct Participant::Impl {
         emit(Event{EventKind::ParticipantLost, pid, it->second.info.name, {}, 0}, out);
         remotes.erase(it);
         for (auto& entry : readers) {
-            auto& states = entry.second.remotes;
-            for (auto s = states.begin(); s != states.end();) {
-                s = s->first.first == pid ? states.erase(s) : std::next(s);
+            LocalReader& r = entry.second;
+            for (auto s = r.remotes.begin(); s != r.remotes.end();) {
+                if (s->first.first != pid) {
+                    ++s;
+                    continue;
+                }
+                if (is_durable(r.qos) && !s->second.awaiting_range) {
+                    if (r.resume.size() >= kMaxResume) r.resume.erase(r.resume.begin());
+                    r.resume[s->first] = s->second.next_seq;
+                }
+                s = r.remotes.erase(s);
             }
+        }
+    }
+
+    /// A participant that said BYE does not come back with the same sequence numbers.
+    void forget_resume(std::uint64_t pid) {
+        for (auto& entry : readers) {
+            auto& resume = entry.second.resume;
+            resume.erase(resume.lower_bound(WriterKey{pid, 0}),
+                         resume.upper_bound(WriterKey{pid, std::numeric_limits<std::uint32_t>::max()}));
         }
     }
 
@@ -357,6 +426,7 @@ struct Participant::Impl {
             handle_announce(p.participant_id, *a, now, out);
         } else if (std::holds_alternative<Bye>(p.body)) {
             drop_remote(p.participant_id, out);
+            forget_resume(p.participant_id);
         } else if (auto* d = std::get_if<Data>(&p.body)) {
             handle_data(p.participant_id, *d, now, out);
         } else if (const auto* h = std::get_if<Heartbeat>(&p.body)) {
@@ -370,6 +440,7 @@ struct Participant::Impl {
 
     void run_timers(TimePoint now, Deferred& out) {
         if (now >= next_announce) send_announce(now);
+        replay_local_history(out);
 
         for (auto& entry : writers) {
             LocalWriter& w = entry.second;
@@ -435,6 +506,7 @@ struct Participant::Impl {
             std::scoped_lock lock(mutex);
             const auto it = writers.find(writer_id);
             if (it == writers.end()) throw std::invalid_argument("unknown writer");
+            replay_local_history(out);  // keeps older samples ahead of this one
             LocalWriter& w = it->second;
             const std::int64_t ts = timestamp_ns(clock->now());
             seq = w.next_seq++;
@@ -594,6 +666,7 @@ std::uint32_t Participant::add_reader(const std::string& topic, const std::strin
     r.topic = topic;
     r.type = type_name;
     r.qos = qos;
+    r.replay_local = is_durable(qos);
     r.handler = std::make_shared<const RawHandler>(std::move(handler));
     const std::uint32_t reader_id = r.id;
     impl_->readers.emplace(reader_id, std::move(r));
