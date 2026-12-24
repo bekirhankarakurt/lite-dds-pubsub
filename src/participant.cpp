@@ -26,6 +26,7 @@ struct StoredSample {
     std::uint64_t seq{0};
     std::int64_t timestamp_ns{0};
     Payload payload;
+    std::vector<std::uint64_t> unicast_to;  ///< participants already sent a unicast repair
 };
 
 struct Pending {
@@ -67,6 +68,7 @@ struct LocalReader {
 struct RemoteEntry {
     RemoteParticipant info;
     TimePoint last_seen;
+    std::optional<PeerAddress> address;  ///< source of the last ANNOUNCE
 };
 
 bool compatible(const Qos& writer, const Qos& reader) {
@@ -179,16 +181,26 @@ struct Participant::Impl {
         emit(Event{EventKind::SamplesLost, pid, remote_name(pid), r.topic, count}, out);
     }
 
+    static bool has_reader(const RemoteEntry& remote, const LocalWriter& w) {
+        const auto& endpoints = remote.info.endpoints;
+        return std::any_of(endpoints.begin(), endpoints.end(), [&w](const EndpointInfo& e) {
+            return e.kind == EndpointKind::Reader && e.topic == w.topic && e.type_name == w.type &&
+                   compatible(w.qos, e.qos);
+        });
+    }
+
     bool has_remote_reader(const LocalWriter& w) const {
-        for (const auto& entry : remotes) {
-            for (const EndpointInfo& e : entry.second.info.endpoints) {
-                if (e.kind == EndpointKind::Reader && e.topic == w.topic && e.type_name == w.type &&
-                    compatible(w.qos, e.qos)) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return std::any_of(remotes.begin(), remotes.end(),
+                           [&w](const auto& entry) { return has_reader(entry.second, w); });
+    }
+
+    /// Unicast address for repairs requested by `pid`. Empty unless the request came from the address
+    /// that announced a matching reader, so a forged NACK cannot redirect repairs to another host.
+    std::optional<PeerAddress> repair_address(std::uint64_t pid, const LocalWriter& w) const {
+        const auto it = remotes.find(pid);
+        if (it == remotes.end() || !has_reader(it->second, w)) return std::nullopt;
+        const std::optional<PeerAddress> source = transport->last_source();
+        return source == it->second.address ? source : std::nullopt;
     }
 
     // ---- reception ------------------------------------------------------------
@@ -278,15 +290,25 @@ struct Participant::Impl {
         }
     }
 
-    void handle_nack(const Nack& n) {
+    void handle_nack(std::uint64_t pid, const Nack& n) {
         const auto it = writers.find(n.writer_id);
         if (it == writers.end()) return;
         LocalWriter& w = it->second;
+        const std::optional<PeerAddress> address = repair_address(pid, w);
         for (const std::uint64_t seq : n.seqs) {
             if (w.history.empty() || seq < w.history.front().seq || seq > w.history.back().seq) continue;
-            const StoredSample& s = w.history[static_cast<std::size_t>(seq - w.history.front().seq)];
-            send_packet(Packet{id, Data{w.id, s.seq, s.timestamp_ns, true, w.topic, w.type, *s.payload}});
+            StoredSample& s = w.history[static_cast<std::size_t>(seq - w.history.front().seq)];
+            const Packet repair{id, Data{w.id, s.seq, s.timestamp_ns, true, w.topic, w.type, *s.payload}};
             ++w.stats.retransmitted;
+            // A repeated request means the unicast repair did not arrive (lost or filtered): use the group.
+            const bool first = std::find(s.unicast_to.begin(), s.unicast_to.end(), pid) == s.unicast_to.end();
+            if (address && first && transport->send_to(encode(repair), *address)) {
+                s.unicast_to.push_back(pid);
+                ++stats.packets_out;
+                ++w.stats.unicast_repairs;
+            } else {
+                send_packet(repair);
+            }
         }
     }
 
@@ -312,6 +334,7 @@ struct Participant::Impl {
         entry.info.lease = std::chrono::milliseconds{a.lease_ms};
         entry.info.endpoints = std::move(a.endpoints);
         entry.last_seen = now;
+        entry.address = transport->last_source();
         if (is_new) {
             emit(Event{EventKind::ParticipantDiscovered, pid, entry.info.name, {}, 0}, out);
             next_announce = now;  // answer newcomers promptly
@@ -332,7 +355,7 @@ struct Participant::Impl {
         } else if (const auto* h = std::get_if<Heartbeat>(&p.body)) {
             handle_heartbeat(p.participant_id, *h, now, out);
         } else if (const auto* n = std::get_if<Nack>(&p.body)) {
-            if (n->target == id) handle_nack(*n);
+            if (n->target == id) handle_nack(p.participant_id, *n);
         }
     }
 
@@ -412,7 +435,7 @@ struct Participant::Impl {
             const Payload payload = std::make_shared<const Bytes>(std::move(data));
             const bool reliable = w.qos.reliability == Reliability::Reliable;
             if (reliable) {
-                w.history.push_back(StoredSample{seq, ts, payload});
+                w.history.push_back(StoredSample{seq, ts, payload, {}});
                 while (w.history.size() > w.qos.history_depth) w.history.pop_front();
             }
             for (auto& entry : readers) {

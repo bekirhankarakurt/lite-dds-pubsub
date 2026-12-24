@@ -61,6 +61,7 @@ struct RemoteParticipant {
 struct WriterStats {
     std::uint64_t published{0};
     std::uint64_t retransmitted{0};
+    std::uint64_t unicast_repairs{0};  ///< part of `retransmitted` sent only to the requesting participant
 };
 
 struct ReaderStats {

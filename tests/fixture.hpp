@@ -48,11 +48,16 @@ public:
     TestNet() : bus_(ldds::MemoryBus::create()), clock_(std::make_shared<ldds::ManualClock>()) {}
 
     std::unique_ptr<ldds::Participant> make(const std::string& name, std::uint64_t id) {
+        return make(name, id, bus_->connect());
+    }
+
+    std::unique_ptr<ldds::Participant> make(const std::string& name, std::uint64_t id,
+                                            std::unique_ptr<ldds::Transport> transport) {
         ldds::Config cfg;
         cfg.name = name;
         cfg.id = id;
         cfg.clock = clock_;
-        return std::make_unique<ldds::Participant>(bus_->connect(), cfg);
+        return std::make_unique<ldds::Participant>(std::move(transport), cfg);
     }
 
     /// Advances virtual time in 5 ms steps, letting the participants exchange packets.
