@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows
 - `Durability::TransientLocal` for reliable readers: a late joiner receives the samples the writer still holds in its
   history, in order, before live ones. The reader requests them with ordinary NACKs, so the wire format is unchanged
   and writers need no upgrade. `logger_subscriber --durable` uses it.
+- End-to-end test of late-joiner history with the example programs over loopback UDP.
 
 ### Changed
 - Repairs go by unicast to the participant that sent the NACK, and fall back to multicast when it has no
@@ -21,6 +22,9 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - A reliable reader no longer discards samples it had already received when an earlier gap becomes unrecoverable.
 - Heartbeats with an empty or inverted sequence range are ignored.
+- `logger_subscriber --count N` stops at exactly N samples when several arrive at once, as in a history or capture
+  replay. It printed and logged the whole batch before.
+- `logger_subscriber` flushes its output as samples arrive, so a pipe or log file is no longer delayed by buffering.
 
 ## [1.0.0] - 2026-11-04
 
