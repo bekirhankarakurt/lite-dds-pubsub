@@ -106,7 +106,8 @@ int main(int argc, char** argv) {
                 participant.spin_once(std::chrono::milliseconds{0});
                 break;
             }
-            participant.spin_once(std::chrono::milliseconds{10});
+            // Flush per batch, so that a pipe or log file shows samples as they arrive.
+            if (participant.spin_once(std::chrono::milliseconds{10}) > 0) std::cout << std::flush;
         }
 
         const ldds::ReaderStats st = sub.stats();
