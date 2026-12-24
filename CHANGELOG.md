@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `Transport::send_to()` and `Transport::last_source()`, with defaults that keep custom transports on multicast.
+- `WriterStats::unicast_repairs`.
+
+### Changed
+- Repairs go by unicast to the participant that sent the NACK, and fall back to multicast when it has no
+  verified unicast address or asks for the same sample again. The wire format is unchanged.
+- The UDP transport sends from a socket with its own port instead of the group port.
+
 ## [1.0.0] - 2026-11-04
 
 ### Added
