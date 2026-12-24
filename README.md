@@ -1,6 +1,6 @@
 # lite-dds-pubsub
 
-Minimal DDS-style publish/subscribe middleware in C++17 over UDP multicast: discovery, typed topics, and QoS (reliable delivery, history, deadline, liveliness) with no dependencies.
+Minimal DDS-style publish/subscribe middleware in C++17 over UDP multicast: discovery, typed topics, and QoS (reliable delivery, history, durability, deadline, liveliness) with no dependencies.
 
 [![CI](https://github.com/bekirhankarakurt/lite-dds-pubsub/actions/workflows/ci.yml/badge.svg)](https://github.com/bekirhankarakurt/lite-dds-pubsub/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/bekirhankarakurt/lite-dds-pubsub/actions/workflows/codeql.yml/badge.svg)](https://github.com/bekirhankarakurt/lite-dds-pubsub/actions/workflows/codeql.yml)
@@ -128,7 +128,7 @@ All binaries land in `build/bin/`. Every tool accepts `--help`; the network opti
 | Tool | Purpose | Notable options |
 |---|---|---|
 | `sensor_publisher` | Publishes a simulated IMU | `--rate`, `--count`, `--best-effort`, `--depth`, `--topic`, `--name`, `--wait` |
-| `logger_subscriber` | Prints and logs samples | `--count`, `--duration`, `--best-effort`, `--deadline <ms>`, `--csv`, `--record`, `--replay`, `--quiet` |
+| `logger_subscriber` | Prints and logs samples | `--count`, `--duration`, `--best-effort`, `--durable`, `--deadline <ms>`, `--csv`, `--record`, `--replay`, `--quiet` |
 | `dds_spy` | Decodes all traffic on the group | `--filter all\|announce\|data\|heartbeat\|nack\|bye`, `--count`, `--duration`, `--record`, `--replay` |
 | `lossy_link_demo` | Reliable vs best-effort over simulated loss | `--loss`, `--samples`, `--seed`, `--depth` |
 | `ldds_bench` | Latency and throughput | `--path loopback\|mem\|udp`, `--size`, `--latency-samples`, `--throughput-samples`, `--best-effort` |
@@ -155,7 +155,14 @@ All binaries land in `build/bin/`. Every tool accepts `--help`; the network opti
    ./build/bin/sensor_publisher  --group 239.255.1.1 --port 7500 --count 10
    ```
 5. **Across machines.** Pass each host's own LAN address: `--iface 192.168.1.10` on one, `--iface 192.168.1.11` on the other, same group and port. The default TTL of 1 keeps traffic on the local subnet.
-6. **Benchmark.** `./build/bin/ldds_bench --path udp --size 256 --best-effort`
+6. **Join late without missing the start.** The publisher keeps its last `--depth` samples; a durable logger started
+   later receives them first, then the live stream:
+   ```bash
+   ./build/bin/sensor_publisher --depth 500 --rate 10 --wait 0 &
+   sleep 5
+   ./build/bin/logger_subscriber --durable
+   ```
+7. **Benchmark.** `./build/bin/ldds_bench --path udp --size 256 --best-effort`
 
 Reference numbers (Release, GCC 13, one Linux container, 64-byte samples, reliable QoS; yours will differ):
 
@@ -199,7 +206,7 @@ Design trade-offs:
 | Multicast for discovery, data and NACKs | Little per-peer state, trivial discovery | No encryption or auth |
 | Repairs go by unicast to the participant that sent the NACK | Other subscribers do not receive samples they already have | A second socket per participant; multicast listeners such as `dds_spy` do not see unicast repairs |
 | Samples sent only while a matching remote reader is known | No traffic on idle topics, loopback shortcut is truly network-free | A reader joining mid-stream misses samples until discovered (a few ms) |
-| Volatile durability: late joiners start at the first sample they see | Simple and predictable | No history replay for new subscribers |
+| Volatile durability by default: late joiners start at the first sample they see | Simple and predictable | History replay is opt-in per reader |
 | Retransmit window = writer `history_depth` | Bounded memory | Older gaps are skipped and reported as `SamplesLost` |
 | Topic and type name carried in every DATA packet | Stateless receivers, safe type matching | About 60 bytes of overhead per sample |
 | Injectable `Clock` and `Transport` | Deterministic tests of leases, deadlines, retransmit | One extra virtual call per packet |
@@ -214,6 +221,23 @@ A UDP participant sends from a socket with its own port, so the source address o
 - the same participant asks for the same sample again, because the unicast repair was lost or blocked by a firewall.
 
 `WriterStats::unicast_repairs` counts the repairs sent by unicast. The packet format is unchanged, so both kinds of peer interoperate.
+
+### Late joiners
+
+A reliable reader created with `Durability::TransientLocal` also receives the samples published before it joined, as far as the writer still holds them:
+
+```cpp
+auto sub = node.create_subscriber<Temperature>("lab/temperature",
+    ldds::Qos::reliable(100).with_durability(ldds::Durability::TransientLocal));
+```
+
+- The reader holds live samples back until the first heartbeat tells it where the writer's history starts, then requests the missing ones with NACKs. Delivery is in order, oldest first.
+- The amount of history is the writer's `history_depth`. Older samples are not reported as lost, because the reader never could have received them. Samples that leave the history during the replay are reported as `SamplesLost`.
+- Without a handler the subscriber queues only its own `history_depth` newest samples, so set it as large as the history you want to `take()`.
+- If a writer's lease expires and it returns with the same id, the reader continues where it stopped instead of delivering the history twice.
+- History lives in the writer's memory: it is gone when the writer is destroyed. Best-effort writers keep none.
+- Durability is a local choice of the reader. It is not announced and the packets are unchanged, so it also works with writers that predate it.
+- A replayed sample is an ordinary repair. A volatile reader that has not seen any packet of that writer yet may take it as its first sample.
 
 ## Wire format
 
@@ -243,11 +267,11 @@ QoS matching: topic and type name must be equal, and a reliable reader does not 
 ## Testing
 
 ```bash
-ctest --test-dir build --output-on-failure                       # 9 test programs
+ctest --test-dir build --output-on-failure                       # 10 test programs
 cmake -S . -B build-asan -DLDDS_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan -j && ctest --test-dir build-asan
 ```
 
-The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec, every truncation of a packet, discovery and lease expiry, retransmit after burst and tail loss, unicast repairs and their multicast fallback, unrecoverable gaps, duplicates, deadlines, record/replay and real UDP multicast. Protocol timing runs on a virtual clock and the in-memory bus, so the suite is fast and deterministic. The UDP tests skip (CTest status "skipped") when multicast sockets cannot be created. CI runs GCC, Clang, an ASan/UBSan job, clang-tidy (`.clang-tidy`), cppcheck and CodeQL; line coverage is published with the [documentation](https://bekirhankarakurt.github.io/lite-dds-pubsub/coverage/).
+The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec, every truncation of a packet, discovery and lease expiry, retransmit after burst and tail loss, unicast repairs and their multicast fallback, unrecoverable gaps, late-joiner history, duplicates, deadlines, record/replay and real UDP multicast. Protocol timing runs on a virtual clock and the in-memory bus, so the suite is fast and deterministic. The UDP tests skip (CTest status "skipped") when multicast sockets cannot be created. CI runs GCC, Clang, an ASan/UBSan job, clang-tidy (`.clang-tidy`), cppcheck and CodeQL; line coverage is published with the [documentation](https://bekirhankarakurt.github.io/lite-dds-pubsub/coverage/).
 
 ## Troubleshooting / FAQ
 
@@ -273,7 +297,7 @@ The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec,
 include/ldds/
   bytes.hpp          little-endian ByteWriter/ByteReader, DecodeError
   serialization.hpp  Serializer<T> trait + built-ins (numbers, string, vector)
-  qos.hpp            Reliability, history depth, deadline
+  qos.hpp            Reliability, history depth, deadline, durability
   clock.hpp          Clock, SteadyClock, ManualClock (virtual time)
   wire.hpp           packet structs, encode/decode
   transport.hpp      Transport interface, UDP config, MemoryBus
@@ -286,7 +310,7 @@ src/                 wire, describe, participant, UDP/memory transports, capture
 apps/                hello_pubsub, sensor_publisher, logger_subscriber, dds_spy, lossy_link_demo
 apps/common/         argument parser, demo message type, helpers
 bench/               ldds_bench
-tests/               check.hpp harness + 9 test programs
+tests/               check.hpp harness + 10 test programs
 docs/                demo.tape (vhs script) and demo.gif
 Doxyfile             API documentation config (published to GitHub Pages)
 .clang-tidy          static analysis profile
@@ -308,7 +332,7 @@ CHANGELOG.md  CONTRIBUTING.md  SECURITY.md
 - [x] CI: sanitizers, clang-tidy, cppcheck, CodeQL, coverage, API docs, tagged releases
 - [ ] Compact numeric topic ids to shrink per-sample overhead
 - [x] Unicast repairs to the requesting reader
-- [ ] Durable (late-joiner) history for reliable topics
+- [x] Durable (late-joiner) history for reliable topics
 - [ ] IPv6 and Windows/macOS CI
 
 ## License
