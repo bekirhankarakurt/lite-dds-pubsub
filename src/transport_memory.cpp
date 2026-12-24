@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 
@@ -105,12 +106,11 @@ void MemoryBus::deliver(const Bytes& datagram, const PeerAddress& from) {
 
 bool MemoryBus::deliver_to(const Bytes& datagram, const PeerAddress& from, const PeerAddress& to) {
     std::scoped_lock lock(mutex_);
-    for (const auto& endpoint : endpoints_) {
-        if (endpoint->address != to) continue;
-        if (!dropped(datagram)) endpoint->push(datagram, from);
-        return true;
-    }
-    return false;
+    const auto it = std::find_if(endpoints_.begin(), endpoints_.end(),
+                                 [&to](const auto& endpoint) { return endpoint->address == to; });
+    if (it == endpoints_.end()) return false;
+    if (!dropped(datagram)) (*it)->push(datagram, from);
+    return true;
 }
 
 void MemoryBus::detach(const std::shared_ptr<Endpoint>& endpoint) {
