@@ -53,7 +53,15 @@ public:
 
     std::unique_ptr<ldds::Participant> make(const std::string& name, std::uint64_t id,
                                             std::unique_ptr<ldds::Transport> transport) {
-        ldds::Config cfg;
+        return make(name, id, std::move(transport), {});
+    }
+
+    std::unique_ptr<ldds::Participant> make(const std::string& name, std::uint64_t id, ldds::Config cfg) {
+        return make(name, id, bus_->connect(), std::move(cfg));
+    }
+
+    std::unique_ptr<ldds::Participant> make(const std::string& name, std::uint64_t id,
+                                            std::unique_ptr<ldds::Transport> transport, ldds::Config cfg) {
         cfg.name = name;
         cfg.id = id;
         cfg.clock = clock_;

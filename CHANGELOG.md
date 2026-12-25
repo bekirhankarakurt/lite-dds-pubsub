@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Fragmentation and reassembly of samples larger than one datagram. `Config::fragment_size` (default 1300)
+  is the payload budget per fragment; `Config::max_sample_size` (default 4 MiB) is the publish limit.
+  Samples that fit in one datagram are still sent as `DATA`. New packet types `DATA_FRAG` and `FRAG_NACK`
+  keep protocol version 1; older peers drop unknown types. Reliable readers request only missing fragments.
+- `WriterStats::fragments_sent`, `WriterStats::fragments_retransmitted`, `ReaderStats::reassembled` and
+  `ReaderStats::dropped`.
 - `Transport::send_to()` and `Transport::last_source()`, with defaults that keep custom transports on multicast.
 - `WriterStats::unicast_repairs`.
 - `Durability::TransientLocal` for reliable readers: a late joiner receives the samples the writer still holds in its
@@ -15,6 +21,7 @@ All notable changes to this project are documented here. The format follows
 - End-to-end test of late-joiner history with the example programs over loopback UDP.
 
 ### Changed
+- The UDP transport raises socket send and receive buffers so a burst of fragments is less likely to be dropped.
 - Repairs go by unicast to the participant that sent the NACK, and fall back to multicast when it has no
   verified unicast address or asks for the same sample again. The wire format is unchanged.
 - The UDP transport sends from a socket with its own port instead of the group port.

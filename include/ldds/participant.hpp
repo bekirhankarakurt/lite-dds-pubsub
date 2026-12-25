@@ -28,6 +28,10 @@ struct Config {
     std::chrono::milliseconds heartbeat_period{100};
     std::chrono::milliseconds nack_interval{20};
     std::shared_ptr<Clock> clock;  ///< null selects SteadyClock
+    /// Sample payload bytes per DATA_FRAG datagram. Samples that fit are sent as DATA.
+    std::size_t fragment_size{kDefaultFragmentSize};
+    /// Serialized samples larger than this are rejected by write().
+    std::size_t max_sample_size{kDefaultMaxSampleSize};
 };
 
 /// Metadata delivered with every sample.
@@ -62,6 +66,8 @@ struct WriterStats {
     std::uint64_t published{0};
     std::uint64_t retransmitted{0};
     std::uint64_t unicast_repairs{0};  ///< part of `retransmitted` sent only to the requesting participant
+    std::uint64_t fragments_sent{0};
+    std::uint64_t fragments_retransmitted{0};
 };
 
 struct ReaderStats {
@@ -70,6 +76,8 @@ struct ReaderStats {
     std::uint64_t duplicates{0};
     std::uint64_t deadline_missed{0};
     std::uint64_t nacks_sent{0};
+    std::uint64_t reassembled{0};  ///< samples rebuilt from DATA_FRAG packets
+    std::uint64_t dropped{0};      ///< incomplete samples discarded before delivery
 };
 
 struct ParticipantStats {

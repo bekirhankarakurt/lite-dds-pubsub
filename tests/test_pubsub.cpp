@@ -136,7 +136,7 @@ TEST(invalid_arguments_are_rejected) {
     CHECK_THROWS(a->create_subscriber<Pose>("pose", zero_depth), std::invalid_argument);
     CHECK_THROWS(a->write(999, Bytes{}), std::invalid_argument);
     const std::uint32_t w = a->add_writer("big", "T", Qos::best_effort());
-    CHECK_THROWS(a->write(w, Bytes(kMaxDatagram, 0)), std::length_error);
+    CHECK_THROWS(a->write(w, Bytes(kDefaultMaxSampleSize + 1, 0)), std::length_error);
 }
 
 TEST(moved_endpoints_stay_registered_once) {
