@@ -41,7 +41,8 @@ void show(const ldds::Bytes& datagram, std::int64_t timestamp_ns, const std::str
 
 int main(int argc, char** argv) {
     std::vector<app::Option> options = {
-        {"filter", app::Kind::Text, "show only: all, announce, data, heartbeat, nack, bye", "all"},
+        {"filter", app::Kind::Text, "show only: all, announce, data, data_frag, heartbeat, nack, frag_nack, bye",
+         "all"},
         {"count", app::Kind::Int, "stop after N packets (0 = unlimited)", "0"},
         {"duration", app::Kind::Real, "stop after N seconds (0 = unlimited)", "0"},
         {"record", app::Kind::Text, "write raw packets to this capture file", ""},
@@ -53,7 +54,8 @@ int main(int argc, char** argv) {
 
     try {
         const std::string filter = args.text("filter");
-        static const char* const kFilters[] = {"all", "announce", "data", "heartbeat", "nack", "bye"};
+        static const char* const kFilters[] = {"all",      "announce", "data", "data_frag",
+                                              "heartbeat", "nack",     "frag_nack", "bye"};
         if (std::find(std::begin(kFilters), std::end(kFilters), filter) == std::end(kFilters)) {
             throw std::invalid_argument("unknown --filter '" + filter + "'");
         }

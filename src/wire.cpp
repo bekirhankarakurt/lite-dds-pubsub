@@ -58,6 +58,28 @@ void write_body(ByteWriter& w, const Nack& n) {
     for (const std::uint64_t s : n.seqs) w.u64(s);
 }
 
+void write_body(ByteWriter& w, const DataFrag& f) {
+    w.u32(f.writer_id);
+    w.u64(f.seq);
+    w.i64(f.timestamp_ns);
+    w.str(f.topic);
+    w.str(f.type_name);
+    w.u32(f.total_size);
+    w.u32(f.fragment_size);
+    w.u32(f.fragment_index);
+    w.u32(f.fragment_count);
+    w.u32(static_cast<std::uint32_t>(f.payload.size()));
+    w.raw(f.payload);
+}
+
+void write_body(ByteWriter& w, const FragNack& n) {
+    w.u64(n.target);
+    w.u32(n.writer_id);
+    w.u64(n.seq);
+    w.u16(checked_u16(n.fragments.size()));
+    for (const std::uint32_t i : n.fragments) w.u32(i);
+}
+
 Reliability read_reliability(ByteReader& r) {
     const std::uint8_t v = r.u8();
     if (v > 1) throw DecodeError("invalid reliability");
@@ -120,6 +142,53 @@ Nack read_nack(ByteReader& r) {
     return n;
 }
 
+std::uint32_t expected_fragment_bytes(std::uint32_t total_size, std::uint32_t fragment_size, std::uint32_t index,
+                                      std::uint32_t count) {
+    if (total_size == 0 || fragment_size == 0 || count == 0) throw DecodeError("invalid fragment metadata");
+    if (index >= count) throw DecodeError("fragment index out of range");
+    if (count == 1) {
+        if (total_size > fragment_size) throw DecodeError("fragment count does not cover sample");
+        return total_size;
+    }
+    const std::uint64_t prefix = static_cast<std::uint64_t>(fragment_size) * static_cast<std::uint64_t>(count - 1U);
+    if (prefix >= total_size) throw DecodeError("fragment layout overflows sample");
+    const std::uint64_t last = static_cast<std::uint64_t>(total_size) - prefix;
+    if (last > fragment_size) throw DecodeError("fragment count does not cover sample");
+    return index + 1U == count ? static_cast<std::uint32_t>(last) : fragment_size;
+}
+
+DataFrag read_data_frag(ByteReader& r, std::uint8_t flags) {
+    DataFrag f;
+    f.reliable = (flags & kFlagReliable) != 0;
+    f.writer_id = r.u32();
+    f.seq = r.u64();
+    f.timestamp_ns = r.i64();
+    f.topic = r.str();
+    f.type_name = r.str();
+    f.total_size = r.u32();
+    f.fragment_size = r.u32();
+    f.fragment_index = r.u32();
+    f.fragment_count = r.u32();
+    const std::uint32_t length = r.u32();
+    const std::uint32_t expected =
+        expected_fragment_bytes(f.total_size, f.fragment_size, f.fragment_index, f.fragment_count);
+    if (length != expected) throw DecodeError("fragment payload length mismatch");
+    f.payload = r.raw(length);
+    return f;
+}
+
+FragNack read_frag_nack(ByteReader& r) {
+    FragNack n;
+    n.target = r.u64();
+    n.writer_id = r.u32();
+    n.seq = r.u64();
+    const std::size_t count = r.u16();
+    if (count * 4 > r.remaining()) throw DecodeError("fragment nack count exceeds payload");
+    n.fragments.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) n.fragments.push_back(r.u32());
+    return n;
+}
+
 }  // namespace
 
 Bytes encode(const Packet& packet) {
@@ -128,7 +197,9 @@ Bytes encode(const Packet& packet) {
     w.u8(kVersion);
     w.u8(static_cast<std::uint8_t>(packet.body.index() + 1));
     const auto* data = std::get_if<Data>(&packet.body);
-    w.u8(data != nullptr && data->reliable ? kFlagReliable : std::uint8_t{0});
+    const auto* frag = std::get_if<DataFrag>(&packet.body);
+    const bool reliable = (data != nullptr && data->reliable) || (frag != nullptr && frag->reliable);
+    w.u8(reliable ? kFlagReliable : std::uint8_t{0});
     w.u8(0);  // reserved
     w.u64(packet.participant_id);
     std::visit([&w](const auto& body) { write_body(w, body); }, packet.body);
@@ -154,7 +225,9 @@ std::optional<Packet> decode(const Bytes& datagram) {
             case 3: p.body = read_data(r, flags); break;
             case 4: p.body = read_heartbeat(r); break;
             case 5: p.body = read_nack(r); break;
-            default: return std::nullopt;
+            case 6: p.body = read_data_frag(r, flags); break;
+            case 7: p.body = read_frag_nack(r); break;
+            default: return std::nullopt;  // unknown types are rejected; older peers drop them
         }
         return p;
     } catch (const DecodeError&) {
@@ -168,7 +241,9 @@ const char* packet_name(const Body& body) noexcept {
         case 1: return "BYE";
         case 2: return "DATA";
         case 3: return "HEARTBEAT";
-        default: return "NACK";
+        case 4: return "NACK";
+        case 5: return "DATA_FRAG";
+        default: return "FRAG_NACK";
     }
 }
 

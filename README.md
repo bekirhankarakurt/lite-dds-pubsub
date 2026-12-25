@@ -18,6 +18,7 @@ Minimal DDS-style publish/subscribe middleware in C++17 over UDP multicast: disc
 
 - **Decoupled nodes.** Publishers and subscribers only share a topic name and a type; they find each other automatically (announce, heartbeat, lease), the way DDS-based avionics and C2 software does.
 - **Two delivery modes.** Best-effort for high-rate telemetry; reliable with NACK-based retransmit and in-order delivery for commands and logs.
+- **Large samples.** Payloads bigger than one datagram are split into `DATA_FRAG` packets and reassembled; a reliable reader asks only for the fragments it missed.
 - **Failure is observable.** Lost samples, missed deadlines and vanished peers are reported as events and counters instead of disappearing silently.
 - **Runs without hardware or a network.** An in-memory bus and a record/replay transport let everything be tested deterministically with a virtual clock.
 - **Small and readable.** About 2k lines of library code, RAII throughout, no raw `new`/`delete`, builds warning-free with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`.
@@ -129,7 +130,7 @@ All binaries land in `build/bin/`. Every tool accepts `--help`; the network opti
 |---|---|---|
 | `sensor_publisher` | Publishes a simulated IMU | `--rate`, `--count`, `--best-effort`, `--depth`, `--topic`, `--name`, `--wait` |
 | `logger_subscriber` | Prints and logs samples | `--count`, `--duration`, `--best-effort`, `--durable`, `--deadline <ms>`, `--csv`, `--record`, `--replay`, `--quiet` |
-| `dds_spy` | Decodes all traffic on the group | `--filter all\|announce\|data\|heartbeat\|nack\|bye`, `--count`, `--duration`, `--record`, `--replay` |
+| `dds_spy` | Decodes all traffic on the group | `--filter all\|announce\|data\|data_frag\|heartbeat\|nack\|frag_nack\|bye`, `--count`, `--duration`, `--record`, `--replay` |
 | `lossy_link_demo` | Reliable vs best-effort over simulated loss | `--loss`, `--samples`, `--seed`, `--depth` |
 | `ldds_bench` | Latency and throughput | `--path loopback\|mem\|udp`, `--size`, `--latency-samples`, `--throughput-samples`, `--best-effort` |
 | `hello_pubsub` | Minimal API example | none |
@@ -190,7 +191,8 @@ Latency is measured with the steady clock and is only meaningful when publisher 
  |  discovery  announce / lease / BYE   -> remote registry |
  |  writers    history ring, heartbeat, NACK service       |
  |  readers    per-writer seq state, reorder buffer,       |
- |             NACK scheduler, deadline monitor            |
+ |             fragment reassembly, NACK scheduler,        |
+ |             deadline monitor                            |
  |  local loopback shortcut (no network round trip)        |
  +--------------------------+------------------------------+
                             | encoded datagrams (wire.hpp)
@@ -211,7 +213,7 @@ Design trade-offs:
 | Retransmit window = writer `history_depth` | Bounded memory | Older gaps are skipped and reported as `SamplesLost` |
 | Topic and type name carried in every DATA packet | Stateless receivers, safe type matching | About 60 bytes of overhead per sample |
 | Injectable `Clock` and `Transport` | Deterministic tests of leases, deadlines, retransmit | One extra virtual call per packet |
-| No fragmentation layer (max 64 KB datagram) | Keeps the wire format small | Keep samples under the path MTU (~1400 B) to avoid IP fragmentation on a LAN |
+| Samples larger than `fragment_size` (default 1300 B) are split into `DATA_FRAG` datagrams | Avoids IP fragmentation and the old 64 KB sample cap | More packets per sample; incomplete best-effort samples are dropped |
 
 ### Repairs
 
@@ -221,7 +223,7 @@ A UDP participant sends from a socket with its own port, so the source address o
 - the peer has no unicast address (it runs a version that sends from the group port, or a custom `Transport` without `send_to()`/`last_source()`);
 - the same participant asks for the same sample again, because the unicast repair was lost or blocked by a firewall.
 
-`WriterStats::unicast_repairs` counts the repairs sent by unicast. The packet format is unchanged, so both kinds of peer interoperate.
+`WriterStats::unicast_repairs` counts the repairs sent by unicast. Whole-sample repairs keep the original `DATA` format. A fragmented sample is repaired with `DATA_FRAG` packets, either the missing slices (`FRAG_NACK`) or every slice when the reader never saw the sample.
 
 ### Late joiners
 
@@ -248,8 +250,8 @@ All integers are little-endian. Strings are a `u16` length plus UTF-8 bytes.
 |---|---|---|
 | magic | 4 | `LDDS` |
 | version | 1 | `1` |
-| type | 1 | 1 ANNOUNCE, 2 BYE, 3 DATA, 4 HEARTBEAT, 5 NACK |
-| flags | 1 | bit 0: DATA is from a reliable writer |
+| type | 1 | 1 ANNOUNCE, 2 BYE, 3 DATA, 4 HEARTBEAT, 5 NACK, 6 DATA_FRAG, 7 FRAG_NACK |
+| flags | 1 | bit 0: DATA or DATA_FRAG is from a reliable writer |
 | reserved | 1 | `0` |
 | participant id | 8 | random per participant |
 
@@ -260,6 +262,10 @@ All integers are little-endian. Strings are a `u16` length plus UTF-8 bytes.
 | DATA | `u32` writer id, `u64` seq, `i64` timestamp ns, topic, type, `u32` length, payload |
 | HEARTBEAT | `u32` writer id, `u64` first seq, `u64` last seq, topic, type |
 | NACK | `u64` target participant, `u32` writer id, `u16` count, `u64` missing seq ... |
+| DATA_FRAG | `u32` writer id, `u64` seq, `i64` timestamp ns, topic, type, `u32` total size, `u32` fragment size, `u32` index, `u32` count, `u32` length, payload |
+| FRAG_NACK | `u64` target participant, `u32` writer id, `u64` seq, `u16` count, `u32` missing fragment index ... |
+
+Samples whose payload fits in `Config::fragment_size` are still sent as `DATA`, so they stay compatible with peers that predate fragmentation. Larger samples use `DATA_FRAG`. Version stays 1: `decode()` rejects an unknown type, and a participant counts that datagram as malformed and drops it. An older peer therefore never mis-reads a fragment; it simply cannot reassemble a large sample.
 
 Capture files (`--record`): magic `LDDSCAP1`, then records of `i64` wall-clock ns, `u32` length, datagram bytes.
 
@@ -268,11 +274,11 @@ QoS matching: topic and type name must be equal, and a reliable reader does not 
 ## Testing
 
 ```bash
-ctest --test-dir build --output-on-failure                       # 10 test programs + 1 end-to-end script
+ctest --test-dir build --output-on-failure                       # 11 test programs + 1 end-to-end script
 cmake -S . -B build-asan -DLDDS_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan -j && ctest --test-dir build-asan
 ```
 
-The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec, every truncation of a packet, discovery and lease expiry, retransmit after burst and tail loss, unicast repairs and their multicast fallback, unrecoverable gaps, late-joiner history, duplicates, deadlines, record/replay and real UDP multicast. Protocol timing runs on a virtual clock and the in-memory bus, so the suite is fast and deterministic. `tests/test_durable_udp.sh` runs `sensor_publisher` and `logger_subscriber` over loopback multicast and checks that a late `--durable` logger gets the history in order and then live samples, and that one without it gets no history; CI repeats it 10 times. The UDP tests skip (CTest status "skipped") when multicast sockets cannot be created. CI runs GCC, Clang, an ASan/UBSan job, clang-tidy (`.clang-tidy`), cppcheck and CodeQL; line coverage is published with the [documentation](https://bekirhankarakurt.github.io/lite-dds-pubsub/coverage/).
+The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec, every truncation of a packet, discovery and lease expiry, retransmit after burst and tail loss, unicast repairs and their multicast fallback, unrecoverable gaps, late-joiner history, duplicates, deadlines, fragmentation and reassembly, record/replay and real UDP multicast. Protocol timing runs on a virtual clock and the in-memory bus, so the suite is fast and deterministic. `tests/test_durable_udp.sh` runs `sensor_publisher` and `logger_subscriber` over loopback multicast and checks that a late `--durable` logger gets the history in order and then live samples, and that one without it gets no history; CI repeats it 10 times. The UDP tests skip (CTest status "skipped") when multicast sockets cannot be created. CI runs GCC, Clang, an ASan/UBSan job, clang-tidy (`.clang-tidy`), cppcheck and CodeQL; line coverage is published with the [documentation](https://bekirhankarakurt.github.io/lite-dds-pubsub/coverage/).
 
 ## Troubleshooting / FAQ
 
@@ -287,6 +293,8 @@ The harness is a 90-line header (`tests/check.hpp`). Tests cover the byte codec,
 **Why are some repairs missing in `dds_spy`?** A repair normally goes by unicast to the subscriber that asked for it. Only repairs that fall back to multicast are visible on the group.
 
 **Reliable samples arrive late.** Repairs wait for the NACK interval (20 ms) and heartbeat period (100 ms); both are fields of `ldds::Config`.
+
+**A large sample never arrives.** The writer splits payloads bigger than `Config::fragment_size` (default 1300 bytes) and rejects anything above `Config::max_sample_size` (default 4 MiB). An older peer drops `DATA_FRAG` packets, so both sides need this version for samples that do not fit in one datagram.
 
 **Is it compatible with real DDS/RTPS?** No. It borrows the concepts (participants, topics, QoS) but uses its own compact wire format.
 
@@ -311,7 +319,7 @@ src/                 wire, describe, participant, UDP/memory transports, capture
 apps/                hello_pubsub, sensor_publisher, logger_subscriber, dds_spy, lossy_link_demo
 apps/common/         argument parser, demo message type, helpers
 bench/               ldds_bench
-tests/               check.hpp harness + 10 test programs, end-to-end UDP script
+tests/               check.hpp harness + 11 test programs, end-to-end UDP script
 docs/                demo.tape (vhs script) and demo.gif
 Doxyfile             API documentation config (published to GitHub Pages)
 .clang-tidy          static analysis profile
@@ -334,6 +342,7 @@ CHANGELOG.md  CONTRIBUTING.md  SECURITY.md
 - [ ] Compact numeric topic ids to shrink per-sample overhead
 - [x] Unicast repairs to the requesting reader
 - [x] Durable (late-joiner) history for reliable topics
+- [x] Fragmentation and reassembly of samples larger than one datagram
 - [ ] IPv6 and Windows/macOS CI
 
 ## License

@@ -59,6 +59,12 @@ public:
         const in_addr iface = parse_addr(cfg.interface_addr, "interface");
 
         const int one = 1;
+        // A fragmented sample is a burst of datagrams; the default buffers drop most of it on loopback.
+        const int buffer_bytes = 1 << 20;
+        set_option(fd_.get(), SOL_SOCKET, SO_RCVBUF, buffer_bytes, "SO_RCVBUF");
+        set_option(fd_.get(), SOL_SOCKET, SO_SNDBUF, buffer_bytes, "SO_SNDBUF");
+        set_option(unicast_fd_.get(), SOL_SOCKET, SO_RCVBUF, buffer_bytes, "SO_RCVBUF");
+        set_option(unicast_fd_.get(), SOL_SOCKET, SO_SNDBUF, buffer_bytes, "SO_SNDBUF");
         set_option(fd_.get(), SOL_SOCKET, SO_REUSEADDR, one, "SO_REUSEADDR");
 #ifdef SO_REUSEPORT
         set_option(fd_.get(), SOL_SOCKET, SO_REUSEPORT, one, "SO_REUSEPORT");

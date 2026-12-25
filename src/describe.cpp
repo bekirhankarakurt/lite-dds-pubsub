@@ -38,6 +38,14 @@ std::string describe(const Packet& packet) {
         os << " -> " << short_id(n->target) << " w#" << n->writer_id << " missing=[";
         for (std::size_t i = 0; i < n->seqs.size(); ++i) os << (i != 0 ? "," : "") << n->seqs[i];
         os << ']';
+    } else if (const auto* f = std::get_if<DataFrag>(&packet.body)) {
+        os << ' ' << f->topic << " w#" << f->writer_id << " seq=" << f->seq << " frag=" << f->fragment_index << '/'
+           << f->fragment_count << " bytes=" << f->payload.size() << '/' << f->total_size
+           << (f->reliable ? " reliable" : " best-effort");
+    } else if (const auto* fn = std::get_if<FragNack>(&packet.body)) {
+        os << " -> " << short_id(fn->target) << " w#" << fn->writer_id << " seq=" << fn->seq << " missing_frags=[";
+        for (std::size_t i = 0; i < fn->fragments.size(); ++i) os << (i != 0 ? "," : "") << fn->fragments[i];
+        os << ']';
     }
     return os.str();
 }

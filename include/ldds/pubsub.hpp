@@ -32,7 +32,7 @@ public:
     ~Publisher() { reset(); }
 
     /// Publishes a sample; returns its sequence number.
-    /// Throws std::length_error if the serialized sample exceeds kMaxPayload.
+    /// Throws std::length_error if the serialized sample exceeds Config::max_sample_size.
     std::uint64_t write(const T& value) { return owner_->write(id_, serialize(value)); }
 
     /// Remote and local readers currently matched to this writer.

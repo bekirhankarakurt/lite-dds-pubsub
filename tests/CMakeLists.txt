@@ -15,6 +15,7 @@ ldds_add_test(capture)
 ldds_add_test(udp)
 ldds_add_test(unicast_repair)
 ldds_add_test(durability)
+ldds_add_test(fragmentation)
 
 if(TARGET sensor_publisher AND TARGET logger_subscriber)
   add_test(NAME durable_udp
